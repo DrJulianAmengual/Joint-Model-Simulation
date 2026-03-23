@@ -1,0 +1,492 @@
+---
+title: "Tumor Burden"
+author: "Julian Amengual"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+This function simulates a realistic clinical trial dataset consisting of:
+
+1. Latent tumor size trajectories for each subject
+2. Observed ctDNA longitudinal measurements, generated as a noisy proxy for the latent tumor burden
+3. Event times from a survival process whose hazard depends on the true (latent) tumor size
+4. Informative dropout, also driven by tumor burden
+5. Optional start–stop interval format, suitable for extended Cox models with time-dependent covariates
+
+The simulation is designed to mimic a setting where treatment may affect tumor growth, tumor burden drives both clinical progression and dropout, and ctDNA represents a measured biomarker that imperfectly reflects the true latent tumor kinetics.
+
+
+Model Structure
+
+1. Longitudinal Tumor Model
+
+For each patient, a baseline tumor size is generated:
+
+Tumor size at time 0 (Tumor(0)) is normally distributed Normal(tumor0_mean, tumor0_sd^2)
+
+Tumor evolution follows a linear growth model with random slopes and optional treatment effect:
+
+Tumor size at time t: Tumor(t) = Tumor(0) + tumor_growth + (random_slope + treatment_effect_tumor * treatment) * t (treatment = 1/0 for this simulation)
+random_slope consists on the random effect of subject, and it is distributed as Normal(0, tumor_slope_sd^2)
+
+2. ctDNA measurement model
+
+ctDNA is modeled as a positive linear function of tumor burden plus Gaussian measurement error
+
+ctDNA_real(t) = k_ctdna*tumor(t)
+ctDNA_obs(t) = max(ctDNA_real(t) + noise, 0), where noise is normally distributed (Normal(0,error_measurement))
+
+3. Survival model
+
+Event times are generated from a non-homogeneous hazard depending on tumor size: 
+
+lambda(t) = lambda0 * exp(alpha_true * Tumor(t))
+Survival times are generated via numerical integration of the cumulative hazard
+
+4. Informative dropout process
+
+A dropout mechanisms is included, also driven by tumor: 
+lambda_dropout(t) = dropout_rate * exp(dropout_coef_tumor * tumor(t))
+
+Observed time: min(Time_event, Time_dropout, Time_followup)
+
+5. Optional start-stop format: 
+
+If include_intervals = TRUE, the output includes (t_start, t_stop) intervals and time_dependent event indicator, compatible with extended cox models. 
+
+
+OUTPUT: a dataframe containing: 
+
+- Subject ID
+- Time of ctDNA measurement
+- True and Observed ctDNA values
+- Treatment assignment
+- Event Time and Event Indicator
+- (optional) Start-stop internal variables for Cox Models
+
+
+```{r}
+generate_latent_tumor_data <- function(
+  N = 200, # Number of participants
+  seed = 112,
+
+ 
+  # --- LATENT TUMOR MODEL PARAMETERS ---
+
+  
+  tumor0_mean = 2,             # mean baseline tumor size
+  tumor0_sd   = 0.6,           # SD of baseline tumor size
+  tumor_growth = 0.3,          # average tumor growth rate per time unit
+  tumor_slope_sd = 0.1,        # SD of random slopes
+
+
+  # treatment allocation and effect on tumor slope
+  
+  trt_prob = 0.5,
+  treatment_effect_tumor = -0.4,
+
+  # --- ctDNA MEASUREMENT MODEL ---
+  
+  k_ctdna = 2.0,               # scale factor: tumor → ctDNA
+  error_measurement = 0.05,    # measurement no
+
+
+   # --- SURVIVAL MODEL PARAMETERS ---
+  
+   lambda0 = 0.03,              # baseline hazard
+   alpha_true = 0.25,           # effect of tumor(t) on hazard
+
+
+  # --- INFORMATIVE DROPOUT MODEL ---
+ 
+   dropout_rate = 0.05,         # baseline dropout hazard
+   dropout_coef_tumor = 0.10,     # dropout dependence on tumor(t)
+
+  
+  # --- DESIGN PARAMETERS ---
+
+  times = 0:11,  # measurement times
+  include_intervals = TRUE
+){
+  if (!is.null(seed)) set.seed(seed)
+  # Treatment assignment
+  trt <- rbinom(N, 1, trt_prob)
+  # Duration of the follow up
+  followup <-length(times)
+  # latent tumor baseline + slope
+  tumor0 <- rnorm(N, tumor0_mean, tumor0_sd)
+  tum_slope_re <- rnorm(N, 0, tumor_slope_sd)
+
+  long_data <- data.frame()
+
+# ==========================================================
+  # 1) GENERATE LONGITUDINAL TUMOR AND ctDNA DATA
+  # ==========================================================
+
+  for (i in 1:N){
+    for (t in times){
+
+      slope_i <- tumor_growth + tum_slope_re[i] + trt[i]*treatment_effect_tumor # Individual-specific slope
+      tumor_t <- tumor0[i] + slope_i * t
+      tumor_t <- pmax(tumor_t, 0) # Latent tumor burden, truncated at 0 (no negative values for tumor size)
+
+      ctdna_real <- k_ctdna * tumor_t # True ctDNA
+      ctdna_obs  <- pmax(ctdna_real + rnorm(1,0,error_measurement), 0) # Observed ctDNA with measurement noise, trucated at 0 (no negative values for ctDNA are allowed)
+
+      long_data <- rbind(long_data,
+                         data.frame(
+                           id=i, time=t, tumor=tumor_t,
+                           ctdna_real=ctdna_real,
+                           ctdna_obs=ctdna_obs,
+                           observed_biomarker = ctdna_obs,
+                           treatment = trt[i]
+                         ))
+    }
+  }
+
+
+# ==========================================================
+  # 2) GENERATE EVENT TIMES FROM A TUMOR-DRIVEN HAZARD
+  # ==========================================================
+
+  event_time <- numeric(N)
+  event <- numeric(N)
+
+  for (i in 1:N){
+    
+    tum_i <- long_data$tumor[long_data$id==i] # trajectory of tumor for subject i
+    t_fun <- approxfun(times, tum_i, rule=2)  # interpolation function tumor(t)
+
+    haz_fun <- function(t) lambda0*exp(alpha_true*t_fun(t)) # hazard λ(t) = λ0 exp(alpha * tumor(t))
+
+     # simulate event time using numerical integration
+    u <- runif(1); cumhaz <- 0; tt <- 0; dt <- 0.01
+    while(cumhaz < -log(u) && tt < followup){
+      cumhaz <- cumhaz + haz_fun(tt)*dt
+      tt <- tt+dt
+    }
+    event_t <- min(tt, followup)
+
+    
+    # ==========================================================
+    # 3) GENERATE DROPOUT TIMES (COMPETING RISK)
+    # ==========================================================
+
+    u2<-runif(1); cum2<-0; td<-0
+    while(cum2 < -log(u2) && td < followup){
+      hazD <- dropout_rate * exp(dropout_coef_tumor*t_fun(td))
+      cum2 <- cum2 + hazD*dt
+      td <- td+dt
+    }
+    drop_t <- min(td,followup)
+
+    obs_t <- min(event_t, drop_t, followup) # Observed final time
+    event[i] <- as.numeric(obs_t==event_t & obs_t<followup)
+    event_time[i] <- obs_t
+  }
+
+  surv_data <- data.frame(id=1:N, time_event=event_time, event=event)
+# merge longitudinal + survival
+  df <- merge(long_data, surv_data, by="id") 
+  df <- df[df$time <= df$time_event, ]
+
+  
+# ==========================================================
+  # 4) OPTIONAL START–STOP FORMAT FOR COX MODELS
+  # ========================================================
+
+  if(include_intervals){
+    df <- df[order(df$id, df$time), ]
+    df$t_start <- df$time
+    df$t_stop  <- pmin(df$time+1, df$time_event)
+
+    # epsilon to avoid zero-length intervals
+    eps <- 1e-3
+    bad <- which((df$t_stop - df$t_start) < eps)
+    df$t_stop[bad] <- df$t_start[bad] + eps
+
+    df <- df[df$t_start < df$time_event, ]
+    df$event_interval <- as.integer(df$t_stop == df$time_event & df$event==1)
+    df <- df[df$t_stop > df$t_start, ]
+    df <- df[order(df$id, df$t_start), ]
+  }
+
+  return(df)
+}
+```
+
+This code snippet summarizes and visualizes the evolution of the simulated biomarker (ctDNA) over time for both treatment groups. It produces descriptive longitudinal plots showing the mean ctDNA levels at each measurement time, accompanied by standard deviation error bars.In addition, it extracts survival outcomes from the simulated dataset and produces Kaplan–Meier estimates for the overall cohort and separately for each treatment group. It provides visual evidence of how treatment and tumor dynamics influence event‑time distributions in the simulated study.
+
+```{r}
+
+  N<-300
+  seed<-112
+  tumor0_mean<- 3
+  tumor0_sd <- 1.5
+  tumor_growth <- 0.3
+  tumor_slope_sd <- 0.2
+  trt_prob <- 0.5
+  treatment_effect_tumor <- -0.4
+  k_ctdna <- 1.5
+  error_measurement <- 0.2
+  lambda0 <- 0.05
+  alpha_true <- 0.25
+  dropout_rate <- 0.02
+  dropout_coef_tumor <- 0.1
+  times <- 0:15
+  include_intervals <- TRUE
+
+cox_data <-generate_latent_tumor_data(N = N,
+  seed = seed,
+
+  # tumor model
+  tumor0_mean = tumor0_mean,
+  tumor0_sd   =  tumor0_sd ,
+  tumor_growth = tumor_growth,
+  tumor_slope_sd = tumor_slope_sd,
+
+  trt_prob = trt_prob,
+  treatment_effect_tumor = treatment_effect_tumor,
+
+  # ctDNA model
+  k_ctdna = k_ctdna ,
+  error_measurement = error_measurement,
+
+  # survival model (hazard depends on tumor)
+  lambda0 = lambda0 ,
+  alpha_true = alpha_true ,
+
+  # dropout
+  dropout_rate = dropout_rate,
+  dropout_coef_tumor =dropout_coef_tumor,
+
+  times = times,
+  include_intervals = include_intervals) #Low baseline hazard: events are more explained by the biomarker)
+
+library(dplyr)
+ 
+ mean_by_time <- cox_data%>% group_by(time,treatment) %>% summarise(mean_bio = mean(ctdna_real, na.rm = T), std_bio = sd(ctdna_real, na.rm = T))
+ 
+ library(ggplot2)
+
+mean_by_time$treatment <- factor(mean_by_time$treatment, labels = c("Control", "Treatment"))
+
+ggplot(mean_by_time, aes(x = time, y = mean_bio, color = treatment, group = treatment)) +
+  geom_line(size = 1) +
+  geom_point(position = position_dodge(width = 0.2), size = 2) +
+  geom_errorbar(
+    aes(ymin = pmax(mean_bio - std_bio, 0), ymax = mean_bio + std_bio),
+    width = 0.15,
+    position = position_dodge(width = 0.2)
+  ) +
+  labs(
+    title = "Mean biomarker over time per each group",
+    x = "Time (months)",
+    y = "Mean biomarker"
+  ) 
+
+
+library(survival)
+library(dplyr)
+surv_data <- cox_data %>% select(id, time_event, event, treatment)%>% unique()
+
+km_model <- survfit(Surv(time_event, event)~1, data = surv_data) # Kaplan Meier curve general
+
+plot(km_model)
+
+library(survminer)
+
+surv_data$treatment <- factor(surv_data$treatment,
+                                   levels = c(0, 1),
+                                   labels = c("Control", "Experimental"))
+
+cox_data$treatment <- factor(cox_data$treatment,
+                                   levels = c(0, 1),
+                                   labels = c("Control", "Experimental"))
+
+# Fit KM with group
+km_model_per_group <- survfit(Surv(time_event, event) ~ treatment, data = surv_data)
+
+# Plot with confidence intervals and risk table
+ggsurvplot(
+  km_model_per_group, data = surv_data,
+  conf.int = TRUE, risk.table = TRUE, pval = TRUE,
+  surv.median.line = "hv",
+  palette = c("#1b9e77", "#d95f02"),
+  legend.title = "Group",
+  xlab = "Time (months)", ylab = "Survival probability",
+  surv.scale = "percent",
+  break.time.by = 3,
+  censor.shape = 124, censor.size = 3,
+  ggtheme = theme_minimal(base_size = 13),
+  risk.table.height = 0.25,
+  risk.table.y.text.col = TRUE,
+  risk.table.y.text = FALSE
+)
+
+
+```
+  
+```{r}
+set.seed(1122)
+
+ids_sample <-cox_data %>% filter(event==0 & treatment == "Control") %>% distinct(id) %>% slice_sample(n = 20)%>% pull(id)
+
+df_plot <-cox_data %>% filter(id %in% ids_sample)
+
+ggplot(df_plot, aes(x = time, group = id)) + 
+  geom_line(aes(y = ctdna_real), color = "black", alpha = 0.6) +
+  geom_line(aes(y = ctdna_obs), color = "red", linetype = "dashed",  alpha = 0.6) +
+  
+  geom_point(aes(y = ctdna_obs), color = "red", alpha = 0.6) +
+  theme_minimal() +
+  labs(title = "Real (black) and observed (red) biomarker trajectories", x = "Time", y= "Biomarker")
+```
+ This code fits two types of Cox regression models to the simulated survival data and presents their estimates in a comparative regression table. One model uses only baseline treatment as a covariate, while the second model uses the full start–stop time‑dependent structure of the data, incorporating the observed biomarker (ctDNA) and its interaction with treatment. This allows assessment of how treatment and longitudinal biomarker information influence the underlying hazard of event occurrence.
+
+```{r}
+library(coxme)
+library(modelsummary)
+
+cox_fit <-coxph(Surv(time_event, event)~treatment, data = surv_data)
+
+cox_extended_fit <-coxph(Surv(t_start, t_stop,event_interval) ~ observed_biomarker   , data = cox_data,x=T)
+
+modelsummary(list("Cox Regression" = cox_fit, "Extended Cox" = cox_extended_fit), exponentiate = T, statistic = "({conf.low}, {conf.high})",  gof_omit = "IC|Log|Score")
+
+
+```
+
+
+
+This code fits a longitudinal mixed‑effects model for the observed biomarker (ctDNA) and then combines it with a Cox survival submodel using a joint modeling approach. The aim is to assess how the biomarker trajectory over time relates to the risk of experiencing the event, fully accounting for measurement error and intra‑subject correlation.
+
+```{r}
+
+#First model: Mixed model for biomarker
+
+library(nlme)
+
+lme_fit <- lme(
+  fixed = observed_biomarker ~ time ,
+  random = ~ time | id,
+  data   = cox_data
+)
+
+
+library(survival)
+cox_fit <- coxph(
+  Surv(time_event, event) ~ 1,
+  data = cox_data,
+  x = TRUE
+)
+
+library(JMbayes2)
+
+jm_fit <- jm(cox_fit, lme_fit, time_var = "time",functional_forms = ~value(observed_biomarker), n_iter = 11000L, n_burnin = 3000L)
+summary(jm_fit)
+```
+Visualization
+
+This code produces a forest plot comparing the true effect of the biomarker on survival (from the data‑generating mechanism) with the corresponding estimates obtained from the Extended Cox model, and
+the Joint Model (JMbayes2).
+
+Only survival‑related parameters are displayed (i.e., hazard ratios), excluding longitudinal parameters.
+
+
+```{r}
+
+library(broom)
+library(dplyr)
+library(ggplot2)
+library(tidyverse)
+
+
+true_df <- tibble(
+  model = "Truth",
+  term  = c("Biomarker", 
+            "biomarker_slope"),
+  
+  # HR(biomarker) in survival
+  estimate = c(
+    exp(alpha_true),              # alpha_true = 0.2 → HR ≈ 1.22
+  
+    # biomarker slope = k_ctdna × tumor_growth
+    k_ctdna * tumor_growth        # e.g. 2 × 0.3 = 0.6
+  ),
+  
+  conf.low = NA,
+  conf.high = NA,
+  group = c("Survival", "Longitudinal")
+)
+
+
+cox_ext_est <- tidy(cox_extended_fit, conf.int = TRUE, exponentiate = TRUE) %>%
+  filter(term == "observed_biomarker") %>%
+  mutate(
+    term = "Biomarker",
+    model = "Extended Cox",
+    group = "Survival"
+  ) %>%
+  select(model, term, estimate, conf.low, conf.high, group)
+
+
+jm_surv <- summary(jm_fit)$Survival
+
+idx_assoc <- grep("value\\(observed_biomarker\\)", rownames(jm_surv))
+
+jm_est <- tibble(
+  model = "Joint Model",
+  term  = "Biomarker",
+  estimate = exp(jm_surv[idx_assoc, "Mean"]),
+  conf.low = exp(jm_surv[idx_assoc, "2.5%"]),
+  conf.high = exp(jm_surv[idx_assoc, "97.5%"]),
+  group = "Survival"
+)
+
+
+lme_est <- tidy(lme_fit, effects = "fixed") %>%
+  filter(term == "time") %>%
+  mutate(
+    term = "observed_biomarker_slope",
+    model = "LME",
+    conf.low = estimate - 1.96 * std.error,
+    conf.high = estimate + 1.96 * std.error,
+    group = "Longitudinal"
+  ) %>%
+  select(model, term, estimate, conf.low, conf.high, group)
+
+all_estimates <- bind_rows(true_df, cox_ext_est, jm_est, lme_est)
+
+
+
+all_estimates %>%
+  filter(group == "Survival") %>%   # ⬅️ FILTRAR SOLO SUPERVIVENCIA
+  ggplot(aes(
+    x = term,
+    y = estimate,
+    ymin = conf.low,
+    ymax = conf.high,
+    color = model
+  )) +
+  geom_pointrange(position = position_dodge(width = 0.5), size = 1) +
+  geom_hline(yintercept = 1, linetype = "dashed", alpha = 0.4) +  # HR=1 línea nula
+  labs(
+    title = "Comparison of Survival Model Effects (Cox vs JM vs Truth)",
+    y = "Hazard Ratio",
+    x = "Parameter"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+
+
+```
+
